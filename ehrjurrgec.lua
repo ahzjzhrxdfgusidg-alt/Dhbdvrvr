@@ -1,6 +1,6 @@
 --!strict
--- Клиентский шаблон MM2: ESP Highlight + Murderer Knife Lead Aim + Sheriff Center FOV Circle + Mini GUI.
--- Константы баллистики ножа и репликация ролей не верифицированы на текущем билде MM2.
+-- Клиентский шаблон MM2: ESP Highlight + Murderer Knife Lead Aim + Sheriff Center FOV Circle + Mini GUI + Client Invisibility.
+-- Константы баллистики ножа, репликация ролей и серверная валидация видимости не верифицированы на текущем билде MM2.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -13,6 +13,8 @@ local Camera: Camera? = Workspace.CurrentCamera
 local Config = {
 	EspEnabled = true,
 	AimEnabled = true,
+	InvisEnabled = false, -- UNVERIFIED: только локальный оверрайд; серверная репликация в MM2 может игнорировать изменения с клиента.
+	InvisTargetTransparency = 1.0, -- 0..1
 	AimMode = "AUTO", -- "AUTO" | "MURDERER" | "SHERIFF"
 	AimSmoothness = 0.35, -- 0.01..1
 	FovCircleRadiusPx = 120,
@@ -29,9 +31,19 @@ type RoleEntry = {
 	updatedAt: number,
 }
 
+type PartSnapshot = {
+	transparency: number,
+	castShadow: boolean,
+}
+
 local roleCache: { [Player]: RoleEntry } = {}
 local highlights: { [Player]: Highlight } = {}
 local playerConns: { [Player]: { RBXScriptConnection } } = {}
+
+local partSnapshots: { [BasePart]: PartSnapshot } = {}
+local decalSnapshots: { [Instance]: number } = {}
+local invisCharConns: { RBXScriptConnection } = {}
+local invisApplied = false
 
 local fovCircle: any = nil
 local fovCircleAvailable = false
@@ -95,6 +107,87 @@ local function getOrCreateEspFolder(): Folder
 end
 
 local espContainer: Folder = getOrCreateEspFolder()
+
+local function clearInvisConnections()
+	for _, conn in ipairs(invisCharConns) do
+		conn:Disconnect()
+	end
+	table.clear(invisCharConns)
+end
+
+local function applyInvisToInstance(inst: Instance)
+	local targetT = math.clamp(Config.InvisTargetTransparency, 0, 1)
+
+	if inst:IsA("BasePart") then
+		if inst.Name == "HumanoidRootPart" then
+			return
+		end
+		if not partSnapshots[inst] then
+			partSnapshots[inst] = {
+				transparency = inst.Transparency,
+				castShadow = inst.CastShadow,
+			}
+		end
+		inst.Transparency = targetT
+		inst.CastShadow = false
+	elseif inst:IsA("Decal") or inst:IsA("Texture") then
+		if decalSnapshots[inst] == nil then
+			decalSnapshots[inst] = inst.Transparency
+		end
+		inst.Transparency = targetT
+	end
+end
+
+local function restoreLocalVisibility()
+	for part, snap in pairs(partSnapshots) do
+		if part and part.Parent then
+			pcall(function()
+				part.Transparency = snap.transparency
+				part.CastShadow = snap.castShadow
+			end)
+		end
+		partSnapshots[part] = nil
+	end
+
+	for inst, oldT in pairs(decalSnapshots) do
+		if inst and inst.Parent then
+			pcall(function()
+				(inst :: any).Transparency = oldT
+			end)
+		end
+		decalSnapshots[inst] = nil
+	end
+
+	invisApplied = false
+end
+
+local function syncLocalInvisibility()
+	local char = LocalPlayer.Character
+	if not Config.InvisEnabled then
+		clearInvisConnections()
+		if invisApplied or next(partSnapshots) ~= nil or next(decalSnapshots) ~= nil then
+			restoreLocalVisibility()
+		end
+		return
+	end
+
+	if not char then
+		return
+	end
+
+	if #invisCharConns == 0 then
+		table.insert(invisCharConns, char.DescendantAdded:Connect(function(desc)
+			if Config.InvisEnabled then
+				applyInvisToInstance(desc)
+			end
+		end))
+	end
+
+	for _, desc in ipairs(char:GetDescendants()) do
+		applyInvisToInstance(desc)
+	end
+	invisApplied = true
+end
 
 -- Не верифицировано на текущем билде MM2: проверь атрибуты/репликацию ролей в новом раунде.
 local function computeRoleUncached(player: Player): string
@@ -186,10 +279,25 @@ local function bindPlayerLifecycle(player: Player)
 	table.insert(conns, player.CharacterAdded:Connect(function()
 		invalidateRole(player)
 		clearHighlight(player)
+		if player == LocalPlayer then
+			clearInvisConnections()
+			table.clear(partSnapshots)
+			table.clear(decalSnapshots)
+			invisApplied = false
+			if Config.InvisEnabled then
+				task.defer(syncLocalInvisibility)
+			end
+		end
 	end))
 	table.insert(conns, player.CharacterRemoving:Connect(function()
 		invalidateRole(player)
 		clearHighlight(player)
+		if player == LocalPlayer then
+			clearInvisConnections()
+			table.clear(partSnapshots)
+			table.clear(decalSnapshots)
+			invisApplied = false
+		end
 	end))
 	table.insert(conns, player.ChildAdded:Connect(function(child)
 		if child:IsA("Backpack") then
@@ -379,6 +487,9 @@ local function mountMiniGui()
 		existing:Destroy()
 	end
 
+	local expandedHeight = 181
+	local collapsedHeight = 30
+
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "RebaseMm2MiniGui"
 	gui.ResetOnSpawn = false
@@ -386,8 +497,8 @@ local function mountMiniGui()
 	gui.Parent = uiRoot
 
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(196, 146)
-	frame.Position = UDim2.new(0, 12, 0.5, -73)
+	frame.Size = UDim2.fromOffset(196, expandedHeight)
+	frame.Position = UDim2.new(0, 12, 0.5, -math.floor(expandedHeight / 2))
 	frame.BackgroundColor3 = Color3.fromRGB(20, 22, 27)
 	frame.BorderSizePixel = 0
 	frame.Active = true
@@ -475,12 +586,17 @@ local function mountMiniGui()
 		modeBtn.Text = "MODE: " .. Config.AimMode
 	end)
 
+	makeToggle("INVIS", 105, Config.InvisEnabled, function(v)
+		Config.InvisEnabled = v
+		syncLocalInvisibility()
+	end)
+
 	local collapsed = false
 	collapseBtn.MouseButton1Click:Connect(function()
 		collapsed = not collapsed
 		body.Visible = not collapsed
 		collapseBtn.Text = collapsed and "+" or "-"
-		frame.Size = collapsed and UDim2.fromOffset(196, 30) or UDim2.fromOffset(196, 146)
+		frame.Size = collapsed and UDim2.fromOffset(196, collapsedHeight) or UDim2.fromOffset(196, expandedHeight)
 	end)
 
 	gui.AncestryChanged:Connect(function(_, parent)
@@ -511,6 +627,8 @@ RunService.RenderStepped:Connect(function()
 	for _, player in ipairs(Players:GetPlayers()) do
 		syncHighlight(player)
 	end
+
+	syncLocalInvisibility()
 
 	local activeRole = resolveActiveAimRole()
 	updateFovCircle(activeRole)
